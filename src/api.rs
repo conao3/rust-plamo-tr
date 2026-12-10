@@ -184,15 +184,11 @@ impl Translator {
             target_language: options.direction.target,
             writing_style: options.writing_style,
         };
-        for line in BufReader::new(self.send(&request)?).lines() {
-            for chunk in parse_event(&line?)? {
-                if chunk.index >= texts.len() {
-                    bail!("PLaMo Translate answered for text {}", chunk.index);
-                }
-                on_chunk(chunk.index, &chunk.text)?;
-            }
-        }
-        Ok(())
+        read_stream(
+            BufReader::new(self.send(&request)?),
+            texts.len(),
+            &mut on_chunk,
+        )
     }
 
     /// Translate `texts` in one request and return the translations in order.
@@ -249,16 +245,52 @@ fn check_status(response: Response) -> Result<Response> {
     Err(ServiceError(message).into())
 }
 
-fn parse_event(line: &str) -> Result<Vec<Chunk>> {
-    let Some(data) = line.strip_prefix("data: ") else {
-        return Ok(Vec::new());
+enum StreamEvent {
+    Ignore,
+    Done,
+    Chunks(Vec<Chunk>),
+}
+
+fn read_stream(
+    reader: impl BufRead,
+    text_count: usize,
+    mut on_chunk: impl FnMut(usize, &str) -> Result<()>,
+) -> Result<()> {
+    let mut done = false;
+    for line in reader.lines() {
+        match parse_event(&line?)? {
+            StreamEvent::Ignore => {}
+            StreamEvent::Done => {
+                done = true;
+                break;
+            }
+            StreamEvent::Chunks(chunks) => {
+                for chunk in chunks {
+                    if chunk.index >= text_count {
+                        bail!("PLaMo Translate answered for text {}", chunk.index);
+                    }
+                    on_chunk(chunk.index, &chunk.text)?;
+                }
+            }
+        }
+    }
+    if !done {
+        bail!("PLaMo Translate stream ended before [DONE]");
+    }
+    Ok(())
+}
+
+fn parse_event(line: &str) -> Result<StreamEvent> {
+    let Some(rest) = line.strip_prefix("data:") else {
+        return Ok(StreamEvent::Ignore);
     };
+    let data = rest.strip_prefix(' ').unwrap_or(rest);
     if data == "[DONE]" {
-        return Ok(Vec::new());
+        return Ok(StreamEvent::Done);
     }
     let event: Event = serde_json::from_str(data)
         .with_context(|| format!("unexpected event from PLaMo Translate: {data}"))?;
-    Ok(event.results)
+    Ok(StreamEvent::Chunks(event.results))
 }
 
 #[cfg(test)]
@@ -268,14 +300,19 @@ mod tests {
     #[test]
     fn parses_stream_events() {
         let line = r#"data: {"results":[{"index":1,"text":"The weather","completed":false}]}"#;
-        let chunks = parse_event(line).unwrap();
+        let StreamEvent::Chunks(chunks) = parse_event(line).unwrap() else {
+            panic!("expected chunks");
+        };
         assert_eq!(chunks.len(), 1);
         assert_eq!(
             (chunks[0].index, chunks[0].text.as_str()),
             (1, "The weather")
         );
-        assert!(parse_event("data: [DONE]").unwrap().is_empty());
-        assert!(parse_event("").unwrap().is_empty());
+        assert!(matches!(
+            parse_event("data: [DONE]").unwrap(),
+            StreamEvent::Done
+        ));
+        assert!(matches!(parse_event("").unwrap(), StreamEvent::Ignore));
     }
 
     #[test]
@@ -310,5 +347,38 @@ mod tests {
             serde_json::to_string(&request).unwrap(),
             r#"{"burst":true,"format":"html","sourceLanguage":"en","sourceText":["Fonts","Faces"],"stream":true,"targetLanguage":"ja"}"#
         );
+    }
+
+    #[test]
+    fn stream_without_done_is_an_error() {
+        let body = concat!(
+            r#"data: {"results":[{"index":0,"text":"Hello","completed":false}]}"#,
+            "\n"
+        );
+        let mut collected = String::new();
+        let result = read_stream(body.as_bytes(), 1, |_, text| {
+            collected.push_str(text);
+            Ok(())
+        });
+        assert!(result.is_err());
+
+        let empty = read_stream("".as_bytes(), 1, |_, _| Ok(()));
+        assert!(empty.is_err());
+    }
+
+    #[test]
+    fn data_without_space_is_parsed() {
+        let body = concat!(
+            r#"data:{"results":[{"index":0,"text":"Hello","completed":true}]}"#,
+            "\n",
+            "data:[DONE]\n"
+        );
+        let mut collected = String::new();
+        read_stream(body.as_bytes(), 1, |_, text| {
+            collected.push_str(text);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(collected, "Hello");
     }
 }
