@@ -1,5 +1,6 @@
 use clap::ValueEnum;
 use serde_json::Value;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum OutputFormat {
@@ -67,7 +68,14 @@ fn text(value: &Value, lines: &mut Vec<String>) {
 }
 
 fn width(cell: &str) -> usize {
-    cell.chars().count()
+    UnicodeWidthStr::width(cell)
+}
+
+fn cell_lines(cell: &str) -> Vec<String> {
+    cell.replace("\r\n", "\n")
+        .split(['\n', '\r'])
+        .map(str::to_owned)
+        .collect()
 }
 
 fn grid(title: Option<&str>, header: Option<Vec<String>>, rows: Vec<Vec<String>>) -> Vec<String> {
@@ -78,10 +86,16 @@ fn grid(title: Option<&str>, header: Option<Vec<String>>, rows: Vec<Vec<String>>
         .chain(rows.iter().map(Vec::len))
         .max()
         .unwrap_or(0);
+    let split_row =
+        |row: &[String]| -> Vec<Vec<String>> { row.iter().map(|cell| cell_lines(cell)).collect() };
+    let header_lines = header.as_deref().map(split_row);
+    let row_lines: Vec<Vec<Vec<String>>> = rows.iter().map(|row| split_row(row)).collect();
     let mut widths = vec![0; columns];
-    for row in header.iter().chain(rows.iter()) {
+    for row in header_lines.iter().chain(row_lines.iter()) {
         for (index, cell) in row.iter().enumerate() {
-            widths[index] = widths[index].max(width(cell));
+            for part in cell {
+                widths[index] = widths[index].max(width(part));
+            }
         }
     }
     let border = format!(
@@ -92,35 +106,51 @@ fn grid(title: Option<&str>, header: Option<Vec<String>>, rows: Vec<Vec<String>>
             .collect::<Vec<_>>()
             .join("+")
     );
-    let line = |row: &Vec<String>| {
-        let cells: Vec<String> = widths
-            .iter()
-            .enumerate()
-            .map(|(index, width)| {
-                let cell = row.get(index).map(String::as_str).unwrap_or("");
-                format!(" {cell}{} ", " ".repeat(width - self::width(cell)))
-            })
-            .collect();
-        format!("|{}|", cells.join("|"))
+    let push_row = |row: &[Vec<String>], out: &mut Vec<String>| {
+        let height = row.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        for line_index in 0..height {
+            let cells: Vec<String> = widths
+                .iter()
+                .enumerate()
+                .map(|(index, width)| {
+                    let cell = row
+                        .get(index)
+                        .and_then(|parts| parts.get(line_index))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    format!(" {cell}{} ", " ".repeat(width - self::width(cell)))
+                })
+                .collect();
+            out.push(format!("|{}|", cells.join("|")));
+        }
     };
     let mut lines = Vec::new();
     if let Some(title) = title {
-        let inner = border.chars().count() - 2;
-        let pad = inner.saturating_sub(width(title));
-        lines.push(format!("+{}+", "-".repeat(inner.max(width(title)))));
-        lines.push(format!(
-            "|{}{title}{}|",
-            " ".repeat(pad / 2),
-            " ".repeat(pad - pad / 2)
-        ));
+        let title_parts = cell_lines(title);
+        let title_width = title_parts
+            .iter()
+            .map(|part| width(part))
+            .max()
+            .unwrap_or(0);
+        let inner = width(&border) - 2;
+        let box_inner = inner.max(title_width);
+        lines.push(format!("+{}+", "-".repeat(box_inner)));
+        for part in title_parts {
+            let pad = box_inner.saturating_sub(width(&part));
+            lines.push(format!(
+                "|{}{part}{}|",
+                " ".repeat(pad / 2),
+                " ".repeat(pad - pad / 2)
+            ));
+        }
     }
     lines.push(border.clone());
-    if let Some(header) = &header {
-        lines.push(line(header));
+    if let Some(header) = &header_lines {
+        push_row(header, &mut lines);
         lines.push(border.clone());
     }
-    for row in &rows {
-        lines.push(line(row));
+    for row in &row_lines {
+        push_row(row, &mut lines);
     }
     lines.push(border);
     lines
@@ -209,6 +239,41 @@ mod tests {
                 "+--------------+--------------+",
             ]
             .join("\n")
+        );
+    }
+
+    #[test]
+    fn table_pads_full_width_characters() {
+        let value = json!({"TranslatedText": "今日は"});
+        let rendered = render(&value, OutputFormat::Table);
+        let widths: Vec<usize> = rendered
+            .lines()
+            .map(unicode_width::UnicodeWidthStr::width)
+            .collect();
+        assert!(!widths.is_empty());
+        assert!(
+            widths.iter().all(|&line_width| line_width == widths[0]),
+            "lines had uneven display widths {widths:?}:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn table_splits_multiline_values() {
+        let value = json!({"TranslatedText": "Hello\n今日は"});
+        let rendered = render(&value, OutputFormat::Table);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(
+            lines.len(),
+            4,
+            "expected top border, 2 content lines, bottom border:\n{rendered}"
+        );
+        let widths: Vec<usize> = lines
+            .iter()
+            .map(|line| unicode_width::UnicodeWidthStr::width(*line))
+            .collect();
+        assert!(
+            widths.iter().all(|&line_width| line_width == widths[0]),
+            "lines had uneven display widths {widths:?}:\n{rendered}"
         );
     }
 }
