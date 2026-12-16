@@ -62,7 +62,7 @@ Read the text from standard input, and print only the translation with `jq`:
 
 ```console
 $ echo "The weather is nice today, so let us go for a walk." \
-    | plamo-tr text translate-text --text file:///dev/stdin | jq -r .TranslatedText
+    | plamo-tr text translate-text --stdin | jq -r .TranslatedText
 今日はいい天気だから、散歩に行こう。
 ```
 
@@ -105,7 +105,9 @@ The command line follows the grammar of the AWS CLI: `plamo-tr [global options] 
 
 | Parameter | Meaning |
 |---|---|
-| `--text <TEXT>` | Text to translate. Required. `file:///dev/stdin` reads standard input. |
+| `--text <TEXT>` | Text to translate, or `file://PATH` for a UTF-8 file. Use either this or `--stdin`. |
+| `--stdin` | Read UTF-8 text from standard input until EOF. |
+| `--input-format <plain\|html>` | Source text format. Defaults to `plain`; use `html` to translate HTML while preserving tags. |
 | `--source-language-code <LANG>` | Source language. When omitted, PLaMo Translate or `plamo-tr` detects it (see below). |
 | `--target-language-code <LANG>` | Target language. When omitted, `plamo-tr` translates Japanese text into English and anything else into Japanese. |
 | `--writing-style <plain\|polite>` | Writing style of the translation. |
@@ -113,16 +115,22 @@ The command line follows the grammar of the AWS CLI: `plamo-tr [global options] 
 
 PLaMo Translate translates between Japanese or English and the other supported languages, so either the source or the target must be `ja` or `en`. When you omit the source and the target is `ja` or `en`, PLaMo Translate detects the source language itself. For other targets, `plamo-tr` detects the source language locally with [whatlang](https://github.com/greyblake/whatlang-rs) and sends it with the request.
 
-### Input from files
+### Input from files or stdin
 
-A value that starts with `file://` names a file to read, for example `--text file://article.txt`.
+Use `--text file://article.txt` for a UTF-8 file, or pipe data into `--stdin`:
+
+```console
+$ plamo-tr text translate-text --stdin --input-format html < article.html
+```
+
+The older `--text file:///dev/stdin` syntax still works on systems with `/dev/stdin`. Empty and whitespace-only input is rejected. Other input is sent without trimming, including Unicode, indentation, and trailing line breaks.
 
 ### Global options
 
 | Option | Meaning |
 |---|---|
-| `--output <json\|text\|table>` | Output format. Defaults to `json`. `text` prints the values of an object tab-separated on one line and each list item on its own line. |
-| `--debug` | Print the parameters and the full error chain to stderr. |
+| `--output <json\|text\|table>` | Output format. Defaults to `json`. `text` separates fields with tabs and keeps embedded newlines and tabs. Use JSON for an unambiguous machine-readable result. `table` shows multiline cells and escapes tabs and other control characters. |
+| `--debug` | Print non-sensitive request options and diagnostic context to stderr. Translation input, auth paths, credentials, URLs with query values, and raw server error bodies are omitted. |
 | `--version` | Print the version. |
 
 `help` prints the help of each level: `plamo-tr help`, `plamo-tr text help`, `plamo-tr text translate-text help`.
@@ -132,9 +140,13 @@ A value that starts with `file://` names a file to read, for example `--text fil
 | Exit code | Meaning |
 |---|---|
 | 0 | Success. |
-| 252 | The command line or a parameter is invalid (unknown command or parameter, unsupported language code, missing or empty `--text`). |
-| 254 | PLaMo Translate cannot handle the request: it answered with an error (including a rejected login), or the language pair is not supported. |
-| 255 | Any other failure, such as an unreadable auth file or an unreachable network. |
+| 252 | The command line or a parameter is invalid (unknown command or parameter, unsupported language code, missing, unreadable, or blank input). |
+| 254 | PLaMo Translate cannot handle the request: it answered with an HTTP or protocol error (including a rejected login), or the language pair is not supported. |
+| 255 | Any other failure, such as an unreadable auth file, a connection failure, or an interrupted stream. |
+
+### Timeouts and retries
+
+Each HTTP request has a 10-second connection timeout and a 5-minute total timeout. Translation requests retry connection failures and HTTP 429, 500, 502, 503, and 504 up to four total attempts. When present, a numeric `Retry-After` is honored up to 30 seconds; a longer wait, an HTTP-date, or an unrecognized value is returned as an HTTP error instead of retrying too early. Otherwise, waits are 5, 10, and 15 seconds. Token refreshes, timeouts after connection, and interrupted response streams are not replayed.
 
 ## Login
 
@@ -196,7 +208,7 @@ $ nix develop
 $ make check
 ```
 
-`make check` runs `nix fmt -- --ci`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. The tests do not call the API.
+`make check` runs `nix fmt -- --ci`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. The tests use synthetic input and loopback HTTP mocks; they do not call the live API or use real credentials.
 
 ## License
 

@@ -3,16 +3,19 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use reqwest::blocking::{Client, Response};
+use reqwest::header::{HeaderValue, RETRY_AFTER};
+use reqwest::{StatusCode, redirect};
 use serde::{Deserialize, Serialize};
 
 use crate::lang::Direction;
 
-const API_URL: &str = "https://api.translate.preferredai.jp";
+const TRANSLATE_URL: &str = "https://api.translate.preferredai.jp/translate-stream";
 const TOKEN_URL: &str = "https://securetoken.googleapis.com/v1/token";
 const SITE_ORIGIN: &str = "https://translate.preferredai.jp";
 const ATTEMPTS: u32 = 4;
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,13 +27,14 @@ pub struct Auth {
 impl Auth {
     pub fn load(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read the auth file {}", path.display()))?;
-        serde_json::from_str(&content).with_context(|| {
-            format!(
-                "{} must be a JSON object with apiKey and refreshToken",
-                path.display()
-            )
-        })
+            .map_err(|error| anyhow::anyhow!("failed to read the auth file ({})", error.kind()))?;
+        let auth: Self = serde_json::from_str(&content).map_err(|_| {
+            anyhow::anyhow!("the auth file must contain apiKey and refreshToken strings")
+        })?;
+        if auth.api_key.trim().is_empty() || auth.refresh_token.trim().is_empty() {
+            bail!("apiKey and refreshToken must not be empty");
+        }
+        Ok(auth)
     }
 }
 
@@ -87,17 +91,6 @@ struct Chunk {
     text: String,
 }
 
-#[derive(Deserialize)]
-struct ErrorBody {
-    error: ErrorDetail,
-}
-
-#[derive(Deserialize)]
-struct ErrorDetail {
-    code: String,
-    message: String,
-}
-
 /// An error answered by PLaMo Translate or its token endpoint.
 #[derive(Debug)]
 pub struct ServiceError(pub String);
@@ -115,29 +108,60 @@ struct IdToken {
     expires_at: Instant,
 }
 
+struct Endpoints {
+    token: String,
+    translate: String,
+}
+
 pub struct Translator {
     client: Client,
     auth: Auth,
     id_token: Mutex<IdToken>,
+    endpoints: Endpoints,
+}
+
+fn client_builder() -> reqwest::blocking::ClientBuilder {
+    Client::builder()
+        // Never follow a redirect carrying auth or translation data.
+        .redirect(redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(300))
 }
 
 impl Translator {
     pub fn sign_in(auth: &Auth) -> Result<Self> {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(300))
-            .build()?;
-        let id_token = refresh(&client, auth)?;
+        Self::sign_in_with(
+            client_builder().build()?,
+            auth,
+            Endpoints {
+                token: TOKEN_URL.into(),
+                translate: TRANSLATE_URL.into(),
+            },
+        )
+    }
+
+    fn sign_in_with(client: Client, auth: &Auth, endpoints: Endpoints) -> Result<Self> {
+        let id_token = refresh(&client, auth, &endpoints.token)?;
         Ok(Self {
             client,
             auth: auth.clone(),
             id_token: Mutex::new(id_token),
+            endpoints,
         })
     }
 
     fn id_token(&self) -> Result<String> {
-        let mut id_token = self.id_token.lock().expect("id token lock poisoned");
-        if Instant::now() + Duration::from_secs(60) >= id_token.expires_at {
-            *id_token = refresh(&self.client, &self.auth)?;
+        let mut id_token = self
+            .id_token
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the ID token lock is unavailable"))?;
+        if id_token
+            .expires_at
+            .saturating_duration_since(Instant::now())
+            <= Duration::from_secs(60)
+        {
+            *id_token = refresh(&self.client, &self.auth, &self.endpoints.token)?;
         }
         Ok(id_token.value.clone())
     }
@@ -146,35 +170,53 @@ impl Translator {
         for attempt in 1..=ATTEMPTS {
             let sent = self
                 .client
-                .post(format!("{API_URL}/translate-stream"))
+                .post(&self.endpoints.translate)
                 .bearer_auth(self.id_token()?)
                 .header("Accept", "text/event-stream")
                 .header("X-App-Source", "browser-extension")
                 .header("X-Plamo-User-Agent", "chrome_extension")
                 .json(request)
                 .send();
-            let retryable = match sent {
-                Ok(response) if response.status().is_server_error() && attempt < ATTEMPTS => {
-                    format!("PLaMo Translate returned {}", response.status())
+            let fallback_delay = Duration::from_secs(5 * u64::from(attempt));
+            let delay = match sent {
+                Ok(response) if response.status().is_success() => return Ok(response),
+                Ok(response) => {
+                    let status = response.status();
+                    let delay =
+                        retry_delay(status, response.headers().get(RETRY_AFTER), fallback_delay);
+                    match delay {
+                        Some(delay) if attempt < ATTEMPTS => delay,
+                        _ => return Err(translation_status_error(status)),
+                    }
                 }
-                Ok(response) => return check_status(response),
-                Err(error) if attempt < ATTEMPTS => error.to_string(),
-                Err(error) => return Err(error).context("failed to reach PLaMo Translate"),
+                // A connection failure can be retried. A timeout after sending may
+                // already have consumed quota, so don't resend the request.
+                Err(error) if error.is_connect() && attempt < ATTEMPTS => fallback_delay,
+                Err(error) => return Err(transport_error("PLaMo Translate", &error)),
             };
-            eprintln!("{retryable} (attempt {attempt} of {ATTEMPTS})");
-            std::thread::sleep(Duration::from_secs(5 * u64::from(attempt)));
+            std::thread::sleep(delay);
         }
         unreachable!()
     }
 
     /// Translate `texts` in one request, calling `on_chunk` with the index of
-    /// the text and the next piece of its translation as they arrive.
+    /// the text and the next piece of its translation as they arrive. Empty
+    /// batches do not make a request; individual texts must not be blank.
+    ///
+    /// If reading the stream fails, callbacks may already have received partial
+    /// translations. The request is not replayed after streaming starts.
     pub fn translate_stream(
         &self,
         texts: &[&str],
         options: &Options,
         mut on_chunk: impl FnMut(usize, &str) -> Result<()>,
     ) -> Result<()> {
+        if texts.is_empty() {
+            return Ok(());
+        }
+        if let Some(index) = texts.iter().position(|text| text.trim().is_empty()) {
+            bail!("text at index {index} is empty");
+        }
         let request = TranslateRequest {
             burst: texts.len() > 1,
             format: options.format.as_str(),
@@ -202,9 +244,60 @@ impl Translator {
     }
 }
 
-fn refresh(client: &Client, auth: &Auth) -> Result<IdToken> {
+fn retry_delay(
+    status: StatusCode,
+    retry_after: Option<&HeaderValue>,
+    fallback: Duration,
+) -> Option<Duration> {
+    if !matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504) {
+        return None;
+    }
+    let delay = match retry_after {
+        Some(value) => {
+            let value = value.to_str().ok()?.trim();
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                // An unsupported or malformed value must not trigger an early retry.
+                return None;
+            }
+            Duration::from_secs(value.parse().ok()?)
+        }
+        None => fallback,
+    };
+    (delay <= MAX_RETRY_DELAY).then_some(delay)
+}
+
+fn service_error(message: impl Into<String>) -> anyhow::Error {
+    ServiceError(message.into()).into()
+}
+
+fn translation_status_error(status: StatusCode) -> anyhow::Error {
+    let hint = match status.as_u16() {
+        401 | 403 => " (request not authorized)",
+        429 => " (rate limited; try again later)",
+        _ => "",
+    };
+    service_error(format!(
+        "PLaMo Translate returned HTTP {}{hint}",
+        status.as_u16()
+    ))
+}
+
+fn transport_error(endpoint: &str, error: &reqwest::Error) -> anyhow::Error {
+    // Neither the error URL nor its sources are safe to print: the token
+    // endpoint URL carries the API key, and a server can echo request data.
+    let detail = if error.is_timeout() {
+        "request timed out"
+    } else if error.is_connect() {
+        "could not connect"
+    } else {
+        "request failed"
+    };
+    anyhow::anyhow!("{endpoint}: {detail}")
+}
+
+fn refresh(client: &Client, auth: &Auth, url: &str) -> Result<IdToken> {
     let response = client
-        .post(TOKEN_URL)
+        .post(url)
         .query(&[("key", &auth.api_key)])
         .header("origin", SITE_ORIGIN)
         .header("referer", format!("{SITE_ORIGIN}/"))
@@ -213,42 +306,40 @@ fn refresh(client: &Client, auth: &Auth) -> Result<IdToken> {
             ("refresh_token", &auth.refresh_token),
         ])
         .send()
-        .context("failed to reach the token endpoint")?;
-    if !response.status().is_success() {
-        return Err(ServiceError(format!(
-            "token refresh failed ({}): sign in to {SITE_ORIGIN} again and update the auth file",
-            response.status()
-        ))
-        .into());
+        .map_err(|error| transport_error("token endpoint", &error))?;
+    let status = response.status();
+    if !status.is_success() {
+        let hint = match status.as_u16() {
+            400 | 401 | 403 => ": sign in again and update the auth file",
+            429 => " (rate limited; try again later)",
+            _ => "",
+        };
+        return Err(service_error(format!(
+            "token refresh failed (HTTP {}){hint}",
+            status.as_u16(),
+        )));
     }
-    let token: TokenResponse = response.json()?;
-    let expires_in: u64 = token
+    let token: TokenResponse = response.json().map_err(|error| {
+        if error.is_decode() {
+            service_error("invalid response from the token endpoint")
+        } else {
+            transport_error("token endpoint", &error)
+        }
+    })?;
+    let expires_at = token
         .expires_in
-        .parse()
-        .context("unexpected expires_in from the token endpoint")?;
+        .parse::<u64>()
+        .ok()
+        .filter(|seconds| *seconds != 0)
+        .and_then(|seconds| Instant::now().checked_add(Duration::from_secs(seconds)))
+        .ok_or_else(|| service_error("invalid token lifetime from the token endpoint"))?;
+    if token.id_token.is_empty() || HeaderValue::from_str(&token.id_token).is_err() {
+        return Err(service_error("invalid ID token from the token endpoint"));
+    }
     Ok(IdToken {
         value: token.id_token,
-        expires_at: Instant::now() + Duration::from_secs(expires_in),
+        expires_at,
     })
-}
-
-fn check_status(response: Response) -> Result<Response> {
-    let status = response.status();
-    if status.is_success() {
-        return Ok(response);
-    }
-    let body = response.text().unwrap_or_default();
-    let message = match serde_json::from_str::<ErrorBody>(&body) {
-        Ok(ErrorBody { error }) => format!("{} ({status}): {}", error.code, error.message),
-        Err(_) => format!("PLaMo Translate returned {status}: {body}"),
-    };
-    Err(ServiceError(message).into())
-}
-
-enum StreamEvent {
-    Ignore,
-    Done,
-    Chunks(Vec<Chunk>),
 }
 
 fn read_stream(
@@ -256,64 +347,66 @@ fn read_stream(
     text_count: usize,
     mut on_chunk: impl FnMut(usize, &str) -> Result<()>,
 ) -> Result<()> {
-    let mut done = false;
+    let mut pending = String::new();
+    let mut seen = vec![false; text_count];
     for line in reader.lines() {
-        match parse_event(&line?)? {
-            StreamEvent::Ignore => {}
-            StreamEvent::Done => {
-                done = true;
-                break;
+        let line = line.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                service_error("PLaMo Translate returned a non-UTF-8 stream")
+            } else {
+                anyhow::anyhow!(
+                    "failed to read the PLaMo Translate stream ({})",
+                    error.kind()
+                )
             }
-            StreamEvent::Chunks(chunks) => {
-                for chunk in chunks {
-                    if chunk.index >= text_count {
-                        bail!("PLaMo Translate answered for text {}", chunk.index);
-                    }
-                    on_chunk(chunk.index, &chunk.text)?;
-                }
+        })?;
+        let Some(data) = line.strip_prefix("data:") else {
+            if line.is_empty() && !pending.is_empty() {
+                return Err(service_error("incomplete event from PLaMo Translate"));
             }
+            continue;
+        };
+        let data = data.strip_prefix(' ').unwrap_or(data);
+        if data == "[DONE]" {
+            if !pending.is_empty() {
+                return Err(service_error("incomplete event from PLaMo Translate"));
+            }
+            if let Some(index) = seen.iter().position(|seen| !seen) {
+                return Err(service_error(format!(
+                    "PLaMo Translate did not answer for text {index}"
+                )));
+            }
+            return Ok(());
+        }
+
+        // The service can send consecutive single-line events without a blank
+        // separator. Keep supporting those, and join split JSON data fields.
+        if !pending.is_empty() {
+            pending.push('\n');
+        }
+        pending.push_str(data);
+        let event: Event = match serde_json::from_str(&pending) {
+            Ok(event) => event,
+            Err(error) if error.is_eof() => continue,
+            Err(_) => return Err(service_error("invalid event from PLaMo Translate")),
+        };
+        pending.clear();
+        for chunk in event.results {
+            let Some(seen) = seen.get_mut(chunk.index) else {
+                return Err(service_error(
+                    "PLaMo Translate answered for an unexpected text index",
+                ));
+            };
+            *seen = true;
+            on_chunk(chunk.index, &chunk.text)?;
         }
     }
-    if !done {
-        bail!("PLaMo Translate stream ended before [DONE]");
-    }
-    Ok(())
-}
-
-fn parse_event(line: &str) -> Result<StreamEvent> {
-    let Some(rest) = line.strip_prefix("data:") else {
-        return Ok(StreamEvent::Ignore);
-    };
-    let data = rest.strip_prefix(' ').unwrap_or(rest);
-    if data == "[DONE]" {
-        return Ok(StreamEvent::Done);
-    }
-    let event: Event = serde_json::from_str(data)
-        .with_context(|| format!("unexpected event from PLaMo Translate: {data}"))?;
-    Ok(StreamEvent::Chunks(event.results))
+    Err(service_error("PLaMo Translate stream ended before [DONE]"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_stream_events() {
-        let line = r#"data: {"results":[{"index":1,"text":"The weather","completed":false}]}"#;
-        let StreamEvent::Chunks(chunks) = parse_event(line).unwrap() else {
-            panic!("expected chunks");
-        };
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(
-            (chunks[0].index, chunks[0].text.as_str()),
-            (1, "The weather")
-        );
-        assert!(matches!(
-            parse_event("data: [DONE]").unwrap(),
-            StreamEvent::Done
-        ));
-        assert!(matches!(parse_event("").unwrap(), StreamEvent::Ignore));
-    }
 
     #[test]
     fn single_text_request_omits_burst_and_auto_source() {
@@ -380,5 +473,283 @@ mod tests {
         })
         .unwrap();
         assert_eq!(collected, "Hello");
+    }
+
+    const TOKEN: &str = r#"{"id_token":"test-id-token","expires_in":"3600"}"#;
+
+    const TRANSLATION: &str = concat!(
+        ": keepalive\r\n",
+        "data: {\"results\": [\r\n",
+        "data: {\"index\":1,\"text\":\"  後半\\n\"}]}\r\n",
+        "\r\n",
+        "data:{\"results\":[{\"index\":0,\"text\":\" first\\n\"}]}\r\n",
+        "data: {\"results\":[{\"index\":1,\"text\":\"です。 \"}]}\r\n",
+        "data: [DONE]\r\n",
+    );
+
+    struct Mock {
+        address: std::net::SocketAddr,
+        handle: std::thread::JoinHandle<Vec<(String, String)>>,
+    }
+
+    struct Reply {
+        status: &'static str,
+        headers: &'static str,
+        body: &'static str,
+    }
+
+    fn reply(status: &'static str, body: &'static str) -> Reply {
+        Reply {
+            status,
+            headers: "",
+            body,
+        }
+    }
+
+    impl Mock {
+        fn start(replies: Vec<Option<Reply>>) -> Self {
+            use std::io::{Read, Write};
+            use std::net::{Ipv4Addr, TcpListener};
+
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let handle =
+                std::thread::spawn(move || {
+                    let mut requests = Vec::new();
+                    for reply in replies {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let mut connection = loop {
+                            match listener.accept() {
+                                Ok((connection, _)) => break connection,
+                                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                    assert!(Instant::now() < deadline, "mock request was not sent");
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                                Err(error) => panic!("mock listener failed: {error}"),
+                            }
+                        };
+                        connection.set_nonblocking(false).unwrap();
+                        connection
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        let mut reader = BufReader::new(&mut connection);
+                        let mut headers = String::new();
+                        let mut length = 0;
+                        loop {
+                            let mut line = String::new();
+                            assert_ne!(
+                                reader.read_line(&mut line).unwrap(),
+                                0,
+                                "incomplete mock request"
+                            );
+                            if line == "\r\n" {
+                                break;
+                            }
+                            if let Some((name, value)) = line.split_once(':')
+                                && name.eq_ignore_ascii_case("content-length")
+                            {
+                                length = value.trim().parse().unwrap();
+                            }
+                            headers.push_str(&line);
+                        }
+                        let mut body = vec![0; length];
+                        reader.read_exact(&mut body).unwrap();
+                        requests.push((headers, String::from_utf8(body).unwrap()));
+                        if let Some(reply) = reply {
+                            write!(
+                            connection,
+                            "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}",
+                            reply.status, reply.body.len(), reply.headers, reply.body,
+                        )
+                        .unwrap();
+                        }
+                    }
+                    requests
+                });
+            Self { address, handle }
+        }
+
+        fn sign_in(&self) -> Result<Translator> {
+            Translator::sign_in_with(
+                client_builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(3))
+                    .build()?,
+                &Auth {
+                    api_key: "test-api-key".into(),
+                    refresh_token: "test-refresh-token".into(),
+                },
+                Endpoints {
+                    token: format!("http://{}/token", self.address),
+                    translate: format!("http://{}/translate-stream", self.address),
+                },
+            )
+        }
+
+        fn requests(self) -> Vec<(String, String)> {
+            self.handle.join().unwrap()
+        }
+    }
+
+    fn options(direction: &Direction) -> Options<'_> {
+        Options {
+            direction,
+            format: Format::Html,
+            writing_style: Some("polite"),
+        }
+    }
+
+    #[test]
+    fn retries_throttling_and_unavailability_and_assembles_batch_in_order() {
+        let too_many = Reply {
+            status: "429 Too Many Requests",
+            headers: "Retry-After: 0\r\n",
+            body: "",
+        };
+        let unavailable = Reply {
+            status: "503 Service Unavailable",
+            headers: "Retry-After: 0\r\n",
+            body: "",
+        };
+        let mock = Mock::start(vec![
+            Some(reply("200 OK", TOKEN)),
+            Some(too_many),
+            Some(unavailable),
+            Some(reply("200 OK", TRANSLATION)),
+        ]);
+        let translator = mock.sign_in().unwrap();
+        let direction = Direction {
+            source: Some("en"),
+            target: "ja",
+        };
+        let options = options(&direction);
+        assert!(
+            translator
+                .translate_batch(&[], &options)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(translator.translate_batch(&[" \n"], &options).is_err());
+        let texts = ["  <p>first</p>\n", "Second"];
+        assert_eq!(
+            translator.translate_batch(&texts, &options).unwrap(),
+            [" first\n", "  後半\nです。 "],
+        );
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].0.starts_with("POST /token?key=test-api-key "));
+        assert!(requests[0].1.contains("refresh_token=test-refresh-token"));
+        for (headers, body) in &requests[1..] {
+            assert!(headers.starts_with("POST /translate-stream "));
+            assert!(headers.contains("authorization: Bearer test-id-token"));
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(body).unwrap(),
+                serde_json::json!({
+                    "burst": true, "format": "html", "sourceLanguage": "en",
+                    "sourceText": texts, "stream": true, "targetLanguage": "ja",
+                    "writingStyle": "polite",
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn excessive_retry_after_returns_a_rate_limit_service_error() {
+        let mock = Mock::start(vec![
+            Some(reply("200 OK", TOKEN)),
+            Some(Reply {
+                status: "429 Too Many Requests",
+                headers: "Retry-After: 31\r\n",
+                body: "private response",
+            }),
+        ]);
+        let translator = mock.sign_in().unwrap();
+        let direction = Direction {
+            source: Some("en"),
+            target: "ja",
+        };
+        let error = translator
+            .translate_batch(&["sample"], &options(&direction))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "PLaMo Translate returned HTTP 429 (rate limited; try again later)"
+        );
+        assert!(error.is::<ServiceError>());
+        assert!(!format!("{error:?}").contains("private response"));
+        assert_eq!(mock.requests().len(), 2);
+    }
+
+    #[test]
+    fn retry_delay_rejects_an_invalid_header_and_non_transient_status() {
+        let fallback = Duration::from_secs(5);
+        assert_eq!(
+            retry_delay(StatusCode::TOO_MANY_REQUESTS, None, fallback),
+            Some(fallback)
+        );
+        assert_eq!(
+            retry_delay(StatusCode::NOT_IMPLEMENTED, None, fallback),
+            None
+        );
+        assert_eq!(
+            retry_delay(
+                StatusCode::TOO_MANY_REQUESTS,
+                Some(&HeaderValue::from_static("unknown")),
+                fallback
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn invalid_token_response_or_lifetime_is_a_redacted_service_error() {
+        for body in [
+            "private invalid response",
+            r#"{"id_token":"private invalid token","expires_in":"18446744073709551615"}"#,
+        ] {
+            let mock = Mock::start(vec![Some(reply("200 OK", body))]);
+            let error = mock.sign_in().err().unwrap();
+            assert!(error.is::<ServiceError>());
+            assert!(!format!("{error:?}").contains("private"));
+            mock.requests();
+        }
+    }
+
+    #[test]
+    fn token_transport_failure_does_not_include_the_query_or_body() {
+        let mock = Mock::start(vec![None]);
+        let error = mock.sign_in().err().unwrap();
+        assert_eq!(error.to_string(), "token endpoint: request failed");
+        assert!(!format!("{error:?}").contains("test-api-key"));
+        assert!(!format!("{error:?}").contains("test-refresh-token"));
+        mock.requests();
+    }
+
+    #[test]
+    fn token_redirect_is_not_followed() {
+        let mock = Mock::start(vec![Some(Reply {
+            status: "307 Temporary Redirect",
+            headers: "Location: /unexpected\r\n",
+            body: "",
+        })]);
+        let error = mock.sign_in().err().unwrap();
+        assert_eq!(error.to_string(), "token refresh failed (HTTP 307)");
+        assert_eq!(mock.requests().len(), 1);
+    }
+
+    #[test]
+    fn missing_invalid_or_out_of_range_events_fail_without_echoing_payload() {
+        for sample in [
+            "data:[DONE]\n",
+            "data: private response\n",
+            "data: {\"results\":[{\"index\":1,\"text\":\"private response\"}]}\n",
+            "data: {\"results\":\n\n",
+        ] {
+            let error = read_stream(sample.as_bytes(), 1, |_, _| Ok(())).unwrap_err();
+            assert!(error.is::<ServiceError>());
+            assert!(!format!("{error:?}").contains("private response"));
+        }
     }
 }

@@ -74,7 +74,18 @@ fn width(cell: &str) -> usize {
 fn cell_lines(cell: &str) -> Vec<String> {
     cell.replace("\r\n", "\n")
         .split(['\n', '\r'])
-        .map(str::to_owned)
+        // Raw tabs and control bytes make terminal column widths unstable.
+        .map(|line| {
+            let mut escaped = String::with_capacity(line.len());
+            for ch in line.chars() {
+                if ch.is_control() {
+                    escaped.extend(ch.escape_default());
+                } else {
+                    escaped.push(ch);
+                }
+            }
+            escaped
+        })
         .collect()
 }
 
@@ -85,7 +96,8 @@ fn grid(title: Option<&str>, header: Option<Vec<String>>, rows: Vec<Vec<String>>
         .into_iter()
         .chain(rows.iter().map(Vec::len))
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(usize::from(title.is_some()));
     let split_row =
         |row: &[String]| -> Vec<Vec<String>> { row.iter().map(|cell| cell_lines(cell)).collect() };
     let header_lines = header.as_deref().map(split_row);
@@ -97,6 +109,12 @@ fn grid(title: Option<&str>, header: Option<Vec<String>>, rows: Vec<Vec<String>>
                 widths[index] = widths[index].max(width(part));
             }
         }
+    }
+    let title_parts = title.map(cell_lines);
+    if let (Some(parts), Some(last)) = (&title_parts, widths.last().copied()) {
+        let title_width = parts.iter().map(|part| width(part)).max().unwrap_or(0);
+        let row_width = widths.iter().sum::<usize>() + 3 * columns - 1;
+        widths[columns - 1] = last + title_width.saturating_sub(row_width);
     }
     let border = format!(
         "+{}+",
@@ -125,15 +143,8 @@ fn grid(title: Option<&str>, header: Option<Vec<String>>, rows: Vec<Vec<String>>
         }
     };
     let mut lines = Vec::new();
-    if let Some(title) = title {
-        let title_parts = cell_lines(title);
-        let title_width = title_parts
-            .iter()
-            .map(|part| width(part))
-            .max()
-            .unwrap_or(0);
-        let inner = width(&border) - 2;
-        let box_inner = inner.max(title_width);
+    if let Some(title_parts) = title_parts {
+        let box_inner = width(&border) - 2;
         lines.push(format!("+{}+", "-".repeat(box_inner)));
         for part in title_parts {
             let pad = box_inner.saturating_sub(width(&part));
@@ -191,7 +202,7 @@ fn table(value: &Value, title: Option<&str>, lines: &mut Vec<String>) {
                         .collect()
                 })
                 .collect();
-            lines.extend(grid(title, Some(header), rows));
+            lines.extend(grid(title, (!header.is_empty()).then_some(header), rows));
         }
         Value::Array(items) => {
             let rows = items.iter().map(|item| vec![scalar(item)]).collect();
@@ -275,5 +286,31 @@ mod tests {
             widths.iter().all(|&line_width| line_width == widths[0]),
             "lines had uneven display widths {widths:?}:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn table_escapes_control_characters_without_changing_json() {
+        let value = json!({"TranslatedText": "次\t行\u{1b}"});
+        let rendered = render(&value, OutputFormat::Table);
+        assert!(rendered.contains(r"次\t行\u{1b}"));
+        assert!(!rendered.contains('\t'));
+        assert!(!rendered.contains('\x1b'));
+        assert_eq!(
+            serde_json::from_str::<Value>(&render(&value, OutputFormat::Json)).unwrap(),
+            value
+        );
+    }
+
+    #[test]
+    fn table_width_includes_a_title_longer_than_the_rows() {
+        for value in [
+            json!({"A much longer title": [{"a": "b"}]}),
+            json!({"A much longer title": []}),
+        ] {
+            let rendered = render(&value, OutputFormat::Table);
+            let lines: Vec<_> = rendered.lines().map(width).collect();
+            assert!(lines.len() >= 3);
+            assert!(lines.iter().all(|line| *line == lines[0]));
+        }
     }
 }

@@ -1,11 +1,12 @@
 mod output;
 
 use std::ffi::OsString;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, anyhow};
-use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 
@@ -24,7 +25,7 @@ struct Cli {
     #[arg(long, global = true, help_heading = "Global Options", value_enum, default_value_t = OutputFormat::Json)]
     output: OutputFormat,
 
-    /// Print the parameters and the full error chain to stderr.
+    /// Print non-sensitive request options and diagnostic context to stderr.
     #[arg(long, global = true, help_heading = "Global Options")]
     debug: bool,
 
@@ -66,10 +67,19 @@ enum LanguageCommand {
 }
 
 #[derive(Args)]
+#[command(group(ArgGroup::new("input").required(true)))]
 struct TranslateTextArgs {
-    /// Text to translate. Use file:///dev/stdin to read standard input.
-    #[arg(long, value_parser = parse_value)]
+    /// Text to translate, or file://PATH to read a UTF-8 file.
+    #[arg(long, group = "input")]
     text: Option<String>,
+
+    /// Read UTF-8 text from standard input.
+    #[arg(long, group = "input")]
+    stdin: bool,
+
+    /// Format of the source text (HTML keeps tags).
+    #[arg(long, value_enum, default_value = "plain")]
+    input_format: InputFormat,
 
     /// Source language code (detected when omitted).
     #[arg(long, value_parser = parse_language_code)]
@@ -88,6 +98,22 @@ struct TranslateTextArgs {
     /// config directory.
     #[arg(long)]
     auth_file: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum InputFormat {
+    Plain,
+    Html,
+}
+
+impl From<InputFormat> for Format {
+    fn from(format: InputFormat) -> Self {
+        match format {
+            InputFormat::Plain => Self::Plain,
+            InputFormat::Html => Self::Html,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum, Serialize)]
@@ -119,11 +145,35 @@ fn parse_language_code(value: &str) -> Result<LanguageCode, String> {
     parse_language(value).map(LanguageCode)
 }
 
-fn parse_value(value: &str) -> Result<String, String> {
-    match value.strip_prefix("file://") {
-        Some(path) => std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}")),
-        None => Ok(value.to_owned()),
+fn read_input(args: &TranslateTextArgs, mut stdin: impl Read) -> Result<String, Failure> {
+    let text = if args.stdin {
+        let mut text = String::new();
+        stdin.read_to_string(&mut text).map_err(|error| {
+            usage(format!(
+                "failed to read UTF-8 text from stdin ({})",
+                error.kind()
+            ))
+        })?;
+        text
+    } else {
+        let value = args
+            .text
+            .as_deref()
+            .ok_or_else(|| usage("provide --text or --stdin"))?;
+        match value.strip_prefix("file://") {
+            Some(path) => std::fs::read_to_string(path).map_err(|error| {
+                usage(format!(
+                    "failed to read the UTF-8 text file ({})",
+                    error.kind()
+                ))
+            })?,
+            None => value.to_owned(),
+        }
+    };
+    if text.trim().is_empty() {
+        return Err(usage("input text is empty"));
     }
+    Ok(text)
 }
 
 #[derive(Serialize)]
@@ -225,22 +275,16 @@ fn translate_text(args: TranslateTextArgs, debug: bool) -> Result<Value, Failure
                 "SourceLanguageCode": args.source_language_code,
                 "TargetLanguageCode": args.target_language_code,
                 "WritingStyle": args.writing_style,
-                "AuthFile": args.auth_file,
+                "InputFormat": args.input_format,
             }))
             .unwrap_or_default()
         );
     }
-    let Some(text) = args.text else {
-        return Err(usage("the required parameter --text was not provided"));
-    };
-    let text = text.trim();
-    if text.is_empty() {
-        return Err(usage("--text is empty"));
-    }
+    let text = read_input(&args, io::stdin().lock())?;
     let direction = resolve(
         args.source_language_code.map(|code| code.0),
         args.target_language_code.map(|code| code.0),
-        text,
+        &text,
     )
     .map_err(Failure::Target)?;
     let auth_file = match args.auth_file {
@@ -250,14 +294,10 @@ fn translate_text(args: TranslateTextArgs, debug: bool) -> Result<Value, Failure
     let translator = Translator::sign_in(&Auth::load(&auth_file)?)?;
     let options = Options {
         direction: &direction,
-        format: Format::Plain,
+        format: args.input_format.into(),
         writing_style: args.writing_style.map(WritingStyle::as_str),
     };
-    let translated_text = translator
-        .translate_batch(&[text], &options)?
-        .remove(0)
-        .trim_end()
-        .to_owned();
+    let translated_text = translator.translate_batch(&[&text], &options)?.remove(0);
     to_value(TranslateTextOutput {
         translated_text,
         source_language_code: direction.source,
@@ -292,6 +332,21 @@ fn run(cli: Cli) -> Result<Value, Failure> {
     }
 }
 
+fn write_output(
+    value: &Value,
+    format: OutputFormat,
+    mut stdout: impl Write,
+) -> Result<(), Failure> {
+    match writeln!(stdout, "{}", output::render(value, format)).and_then(|()| stdout.flush()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(Failure::Other(anyhow!(
+            "failed to write stdout ({})",
+            error.kind()
+        ))),
+    }
+}
+
 fn main() -> ExitCode {
     let args = rewrite_help(std::env::args_os().collect());
     let matches = match Cli::command().try_get_matches_from(args) {
@@ -310,7 +365,7 @@ fn main() -> ExitCode {
     };
     let format = cli.output;
     let debug = cli.debug;
-    let result = run(cli).map(|value| println!("{}", output::render(&value, format)));
+    let result = run(cli).and_then(|value| write_output(&value, format, io::stdout().lock()));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
@@ -372,16 +427,69 @@ mod tests {
         assert!(parse(&["plamo-tr", "text", "translate-text", "こんにちは"]).is_err());
     }
 
+    fn translation_args(words: &[&str]) -> TranslateTextArgs {
+        let command = parse(words).unwrap().command;
+        match command {
+            Command::Text {
+                command: TextCommand::TranslateText(args),
+            } => args,
+            _ => panic!("parsed another command"),
+        }
+    }
+
     #[test]
-    fn reads_values_from_files() {
-        let path = std::env::temp_dir().join("plamo-tr-parse-value-test.txt");
-        std::fs::write(&path, "こんにちは").unwrap();
+    fn stdin_preserves_unicode_and_surrounding_whitespace() {
+        let args = translation_args(&["plamo-tr", "text", "translate-text", "--stdin"]);
+        let sample = "  first line\n続き\r\n";
         assert_eq!(
-            parse_value(&format!("file://{}", path.display())),
-            Ok("こんにちは".to_owned())
+            read_input(&args, sample.as_bytes()).ok().as_deref(),
+            Some(sample)
         );
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(parse_value("Hello"), Ok("Hello".to_owned()));
+        assert_eq!(
+            read_input(&args, "\t\r\n".as_bytes())
+                .err()
+                .unwrap()
+                .exit_code(),
+            252
+        );
+        assert_eq!(
+            read_input(&args, [0xff].as_slice())
+                .err()
+                .unwrap()
+                .exit_code(),
+            252
+        );
+    }
+
+    #[test]
+    fn literal_preserves_surrounding_whitespace_and_accepts_html() {
+        let sample = "  <p>こんにちは</p>\n";
+        let args = translation_args(&[
+            "plamo-tr",
+            "text",
+            "translate-text",
+            "--text",
+            sample,
+            "--input-format",
+            "html",
+        ]);
+        assert_eq!(Format::from(args.input_format), Format::Html);
+        assert_eq!(read_input(&args, io::empty()).ok().as_deref(), Some(sample));
+    }
+
+    #[test]
+    fn broken_stdout_pipe_is_not_a_panic() {
+        struct BrokenPipe;
+        impl Write for BrokenPipe {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(write_output(&json!("output"), OutputFormat::Json, BrokenPipe).is_ok());
     }
 
     #[test]
