@@ -574,6 +574,7 @@ mod tests {
             Translator::sign_in_with(
                 client_builder()
                     .no_proxy()
+                    .tls_certs_only([])
                     .timeout(Duration::from_secs(3))
                     .build()?,
                 &Auth {
