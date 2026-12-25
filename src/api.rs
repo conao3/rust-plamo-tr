@@ -15,6 +15,7 @@ const TRANSLATE_URL: &str = "https://api.translate.preferredai.jp/translate-stre
 const TOKEN_URL: &str = "https://securetoken.googleapis.com/v1/token";
 const SITE_ORIGIN: &str = "https://translate.preferredai.jp";
 const ATTEMPTS: u32 = 4;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Deserialize)]
@@ -118,6 +119,7 @@ pub struct Translator {
     auth: Auth,
     id_token: Mutex<IdToken>,
     endpoints: Endpoints,
+    timeout: Duration,
 }
 
 fn client_builder() -> reqwest::blocking::ClientBuilder {
@@ -126,7 +128,6 @@ fn client_builder() -> reqwest::blocking::ClientBuilder {
         .redirect(redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(300))
 }
 
 impl Translator {
@@ -138,16 +139,23 @@ impl Translator {
                 token: TOKEN_URL.into(),
                 translate: TRANSLATE_URL.into(),
             },
+            REQUEST_TIMEOUT,
         )
     }
 
-    fn sign_in_with(client: Client, auth: &Auth, endpoints: Endpoints) -> Result<Self> {
-        let id_token = refresh(&client, auth, &endpoints.token)?;
+    fn sign_in_with(
+        client: Client,
+        auth: &Auth,
+        endpoints: Endpoints,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let id_token = refresh(&client, auth, &endpoints.token, timeout)?;
         Ok(Self {
             client,
             auth: auth.clone(),
             id_token: Mutex::new(id_token),
             endpoints,
+            timeout,
         })
     }
 
@@ -161,7 +169,12 @@ impl Translator {
             .saturating_duration_since(Instant::now())
             <= Duration::from_secs(60)
         {
-            *id_token = refresh(&self.client, &self.auth, &self.endpoints.token)?;
+            *id_token = refresh(
+                &self.client,
+                &self.auth,
+                &self.endpoints.token,
+                self.timeout,
+            )?;
         }
         Ok(id_token.value.clone())
     }
@@ -171,6 +184,9 @@ impl Translator {
             let sent = self
                 .client
                 .post(&self.endpoints.translate)
+                // The timeout of a blocking client restarts on every read of
+                // the body. The timeout of a request covers the whole stream.
+                .timeout(self.timeout)
                 .bearer_auth(self.id_token()?)
                 .header("Accept", "text/event-stream")
                 .header("X-App-Source", "browser-extension")
@@ -295,9 +311,10 @@ fn transport_error(endpoint: &str, error: &reqwest::Error) -> anyhow::Error {
     anyhow::anyhow!("{endpoint}: {detail}")
 }
 
-fn refresh(client: &Client, auth: &Auth, url: &str) -> Result<IdToken> {
+fn refresh(client: &Client, auth: &Auth, url: &str, timeout: Duration) -> Result<IdToken> {
     let response = client
         .post(url)
+        .timeout(timeout)
         .query(&[("key", &auth.api_key)])
         .header("origin", SITE_ORIGIN)
         .header("referer", format!("{SITE_ORIGIN}/"))
@@ -319,13 +336,13 @@ fn refresh(client: &Client, auth: &Auth, url: &str) -> Result<IdToken> {
             status.as_u16(),
         )));
     }
-    let token: TokenResponse = response.json().map_err(|error| {
-        if error.is_decode() {
-            service_error("invalid response from the token endpoint")
-        } else {
-            transport_error("token endpoint", &error)
-        }
-    })?;
+    // Read the body before parsing it: `Response::json` reports an interrupted
+    // body and malformed JSON as the same kind of error.
+    let body = response
+        .bytes()
+        .map_err(|error| transport_error("token endpoint", &error))?;
+    let token: TokenResponse = serde_json::from_slice(&body)
+        .map_err(|_| service_error("invalid response from the token endpoint"))?;
     let expires_at = token
         .expires_in
         .parse::<u64>()
@@ -342,6 +359,13 @@ fn refresh(client: &Client, auth: &Auth, url: &str) -> Result<IdToken> {
     })
 }
 
+fn is_timeout(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<reqwest::Error>())
+        .is_some_and(reqwest::Error::is_timeout)
+}
+
 fn read_stream(
     reader: impl BufRead,
     text_count: usize,
@@ -353,6 +377,8 @@ fn read_stream(
         let line = line.map_err(|error| {
             if error.kind() == std::io::ErrorKind::InvalidData {
                 service_error("PLaMo Translate returned a non-UTF-8 stream")
+            } else if is_timeout(&error) {
+                anyhow::anyhow!("PLaMo Translate: request timed out")
             } else {
                 anyhow::anyhow!(
                     "failed to read the PLaMo Translate stream ({})",
@@ -496,6 +522,18 @@ mod tests {
         status: &'static str,
         headers: &'static str,
         body: &'static str,
+        delivery: Delivery,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Delivery {
+        Complete,
+        /// Close the connection before the announced length is sent.
+        Truncated,
+        /// Send nothing after the headers until the client gives up.
+        Stalled,
+        /// Send comment lines well past the request timeout, then the body.
+        KeepAlive,
     }
 
     fn reply(status: &'static str, body: &'static str) -> Reply {
@@ -503,80 +541,114 @@ mod tests {
             status,
             headers: "",
             body,
+            delivery: Delivery::Complete,
+        }
+    }
+
+    impl Reply {
+        fn send(&self, connection: &mut std::net::TcpStream) {
+            use std::io::Write;
+
+            const KEEPALIVE: &str = ": keepalive\n";
+            const KEEPALIVES: usize = 60;
+            const INTERVAL: Duration = Duration::from_millis(50);
+
+            let length = match self.delivery {
+                Delivery::Complete => self.body.len(),
+                Delivery::Truncated | Delivery::Stalled => self.body.len() + 1,
+                Delivery::KeepAlive => KEEPALIVE.len() * KEEPALIVES + self.body.len(),
+            };
+            write!(
+                connection,
+                "HTTP/1.1 {}\r\nContent-Length: {length}\r\nConnection: close\r\n{}\r\n",
+                self.status, self.headers,
+            )
+            .unwrap();
+            match self.delivery {
+                Delivery::Complete | Delivery::Truncated => {}
+                Delivery::Stalled => {
+                    std::thread::sleep(INTERVAL * KEEPALIVES as u32);
+                    return;
+                }
+                Delivery::KeepAlive => {
+                    for _ in 0..KEEPALIVES {
+                        if connection.write_all(KEEPALIVE.as_bytes()).is_err() {
+                            return;
+                        }
+                        std::thread::sleep(INTERVAL);
+                    }
+                }
+            }
+            // The client may already have timed out and closed the connection.
+            let _ = connection.write_all(self.body.as_bytes());
         }
     }
 
     impl Mock {
         fn start(replies: Vec<Option<Reply>>) -> Self {
-            use std::io::{Read, Write};
+            use std::io::Read;
             use std::net::{Ipv4Addr, TcpListener};
 
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             listener.set_nonblocking(true).unwrap();
             let address = listener.local_addr().unwrap();
-            let handle =
-                std::thread::spawn(move || {
-                    let mut requests = Vec::new();
-                    for reply in replies {
-                        let deadline = Instant::now() + Duration::from_secs(5);
-                        let mut connection = loop {
-                            match listener.accept() {
-                                Ok((connection, _)) => break connection,
-                                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                    assert!(Instant::now() < deadline, "mock request was not sent");
-                                    std::thread::sleep(Duration::from_millis(5));
-                                }
-                                Err(error) => panic!("mock listener failed: {error}"),
+            let handle = std::thread::spawn(move || {
+                let mut requests = Vec::new();
+                for reply in replies {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut connection = loop {
+                        match listener.accept() {
+                            Ok((connection, _)) => break connection,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                assert!(Instant::now() < deadline, "mock request was not sent");
+                                std::thread::sleep(Duration::from_millis(5));
                             }
-                        };
-                        connection.set_nonblocking(false).unwrap();
-                        connection
-                            .set_read_timeout(Some(Duration::from_secs(5)))
-                            .unwrap();
-                        let mut reader = BufReader::new(&mut connection);
-                        let mut headers = String::new();
-                        let mut length = 0;
-                        loop {
-                            let mut line = String::new();
-                            assert_ne!(
-                                reader.read_line(&mut line).unwrap(),
-                                0,
-                                "incomplete mock request"
-                            );
-                            if line == "\r\n" {
-                                break;
-                            }
-                            if let Some((name, value)) = line.split_once(':')
-                                && name.eq_ignore_ascii_case("content-length")
-                            {
-                                length = value.trim().parse().unwrap();
-                            }
-                            headers.push_str(&line);
+                            Err(error) => panic!("mock listener failed: {error}"),
                         }
-                        let mut body = vec![0; length];
-                        reader.read_exact(&mut body).unwrap();
-                        requests.push((headers, String::from_utf8(body).unwrap()));
-                        if let Some(reply) = reply {
-                            write!(
-                            connection,
-                            "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}",
-                            reply.status, reply.body.len(), reply.headers, reply.body,
-                        )
+                    };
+                    connection.set_nonblocking(false).unwrap();
+                    connection
+                        .set_read_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
+                    let mut reader = BufReader::new(&mut connection);
+                    let mut headers = String::new();
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        assert_ne!(
+                            reader.read_line(&mut line).unwrap(),
+                            0,
+                            "incomplete mock request"
+                        );
+                        if line == "\r\n" {
+                            break;
                         }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                        headers.push_str(&line);
                     }
-                    requests
-                });
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    requests.push((headers, String::from_utf8(body).unwrap()));
+                    if let Some(reply) = reply {
+                        reply.send(&mut connection);
+                    }
+                }
+                requests
+            });
             Self { address, handle }
         }
 
         fn sign_in(&self) -> Result<Translator> {
+            self.sign_in_with_timeout(Duration::from_secs(3))
+        }
+
+        fn sign_in_with_timeout(&self, timeout: Duration) -> Result<Translator> {
             Translator::sign_in_with(
-                client_builder()
-                    .no_proxy()
-                    .tls_certs_only([])
-                    .timeout(Duration::from_secs(3))
-                    .build()?,
+                client_builder().no_proxy().tls_certs_only([]).build()?,
                 &Auth {
                     api_key: "test-api-key".into(),
                     refresh_token: "test-refresh-token".into(),
@@ -585,6 +657,7 @@ mod tests {
                     token: format!("http://{}/token", self.address),
                     translate: format!("http://{}/translate-stream", self.address),
                 },
+                timeout,
             )
         }
 
@@ -607,11 +680,13 @@ mod tests {
             status: "429 Too Many Requests",
             headers: "Retry-After: 0\r\n",
             body: "",
+            delivery: Delivery::Complete,
         };
         let unavailable = Reply {
             status: "503 Service Unavailable",
             headers: "Retry-After: 0\r\n",
             body: "",
+            delivery: Delivery::Complete,
         };
         let mock = Mock::start(vec![
             Some(reply("200 OK", TOKEN)),
@@ -664,6 +739,7 @@ mod tests {
                 status: "429 Too Many Requests",
                 headers: "Retry-After: 31\r\n",
                 body: "private response",
+                delivery: Delivery::Complete,
             }),
         ]);
         let translator = mock.sign_in().unwrap();
@@ -734,6 +810,7 @@ mod tests {
             status: "307 Temporary Redirect",
             headers: "Location: /unexpected\r\n",
             body: "",
+            delivery: Delivery::Complete,
         })]);
         let error = mock.sign_in().err().unwrap();
         assert_eq!(error.to_string(), "token refresh failed (HTTP 307)");
@@ -751,6 +828,71 @@ mod tests {
             let error = read_stream(sample.as_bytes(), 1, |_, _| Ok(())).unwrap_err();
             assert!(error.is::<ServiceError>());
             assert!(!format!("{error:?}").contains("private response"));
+        }
+    }
+
+    const SHORT_TIMEOUT: Duration = Duration::from_millis(500);
+
+    fn translate_with(delivery: Delivery) -> anyhow::Error {
+        const BODY: &str = "data: {\"results\":[{\"index\":0,\"text\":\"訳\"}]}\ndata: [DONE]\n";
+        let body = match delivery {
+            Delivery::Truncated => ": keepalive\n",
+            _ => BODY,
+        };
+        let mock = Mock::start(vec![
+            Some(reply("200 OK", TOKEN)),
+            Some(Reply {
+                delivery,
+                ..reply("200 OK", body)
+            }),
+        ]);
+        let translator = mock.sign_in_with_timeout(SHORT_TIMEOUT).unwrap();
+        let direction = Direction {
+            source: Some("en"),
+            target: "ja",
+        };
+        let error = translator
+            .translate_batch(&["sample"], &options(&direction))
+            .unwrap_err();
+        assert_eq!(mock.requests().len(), 2);
+        error
+    }
+
+    #[test]
+    fn total_timeout_ends_a_stream_that_keeps_sending() {
+        let error = translate_with(Delivery::KeepAlive);
+        assert_eq!(error.to_string(), "PLaMo Translate: request timed out");
+        assert!(!error.is::<ServiceError>());
+    }
+
+    #[test]
+    fn stalled_stream_is_reported_as_a_timeout() {
+        let error = translate_with(Delivery::Stalled);
+        assert_eq!(error.to_string(), "PLaMo Translate: request timed out");
+        assert!(!error.is::<ServiceError>());
+    }
+
+    #[test]
+    fn truncated_stream_is_a_transport_error() {
+        let error = translate_with(Delivery::Truncated);
+        assert!(error.to_string().starts_with("failed to read"), "{error}");
+        assert!(!error.is::<ServiceError>());
+    }
+
+    #[test]
+    fn interrupted_token_response_is_a_transport_error() {
+        for (delivery, message) in [
+            (Delivery::Truncated, "token endpoint: request failed"),
+            (Delivery::Stalled, "token endpoint: request timed out"),
+        ] {
+            let mock = Mock::start(vec![Some(Reply {
+                delivery,
+                ..reply("200 OK", TOKEN)
+            })]);
+            let error = mock.sign_in_with_timeout(SHORT_TIMEOUT).err().unwrap();
+            assert_eq!(error.to_string(), message);
+            assert!(!error.is::<ServiceError>());
+            mock.requests();
         }
     }
 }

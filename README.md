@@ -105,7 +105,7 @@ The command line follows the grammar of the AWS CLI: `plamo-tr [global options] 
 
 | Parameter | Meaning |
 |---|---|
-| `--text <TEXT>` | Text to translate, or `file://PATH` for a UTF-8 file. Use either this or `--stdin`. |
+| `--text <TEXT>` | Text to translate, or `file://PATH` for a UTF-8 file. Use either this or `--stdin`. Write `--text=<TEXT>` when the text starts with a hyphen. |
 | `--stdin` | Read UTF-8 text from standard input until EOF. |
 | `--input-format <plain\|html>` | Source text format. Defaults to `plain`; use `html` to translate HTML while preserving tags. |
 | `--source-language-code <LANG>` | Source language. When omitted, PLaMo Translate or `plamo-tr` detects it (see below). |
@@ -141,12 +141,12 @@ The older `--text file:///dev/stdin` syntax still works on systems with `/dev/st
 |---|---|
 | 0 | Success. |
 | 252 | The command line or a parameter is invalid (unknown command or parameter, unsupported language code, missing, unreadable, or blank input). |
-| 254 | PLaMo Translate cannot handle the request: it answered with an HTTP or protocol error (including a rejected login), or the language pair is not supported. |
-| 255 | Any other failure, such as an unreadable auth file, a connection failure, or an interrupted stream. |
+| 254 | PLaMo Translate cannot handle the request: it answered with an HTTP or protocol error (including a rejected login), the language pair is not supported, or the source language cannot be detected for a target other than `ja` or `en`. |
+| 255 | Any other failure, such as an unreadable auth file, a connection failure, a timeout, an interrupted response, or an unwritable stdout. |
 
 ### Timeouts and retries
 
-Each HTTP request has a 10-second connection timeout and a 5-minute total timeout. Translation requests retry connection failures and HTTP 429, 500, 502, 503, and 504 up to four total attempts. When present, a numeric `Retry-After` is honored up to 30 seconds; a longer wait, an HTTP-date, or an unrecognized value is returned as an HTTP error instead of retrying too early. Otherwise, waits are 5, 10, and 15 seconds. Token refreshes, timeouts after connection, and interrupted response streams are not replayed.
+Each HTTP request has a 10-second connection timeout and a 5-minute total timeout that includes reading the whole response stream. Translation requests retry connection failures and HTTP 429, 500, 502, 503, and 504 up to four total attempts. When present, a numeric `Retry-After` is honored up to 30 seconds; a longer wait, an HTTP-date, or an unrecognized value is returned as an HTTP error instead of retrying too early. Otherwise, waits are 5, 10, and 15 seconds. Token refreshes, timeouts after connection, and interrupted response streams are not replayed.
 
 ## Login
 

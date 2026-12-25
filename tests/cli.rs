@@ -80,3 +80,54 @@ fn binary_accepts_stdin_and_html_before_validating_the_language_pair() {
     assert!(!stderr.contains("synthetic private text"));
     assert!(!stderr.contains("synthetic-private-auth-path"));
 }
+
+#[test]
+fn closed_stderr_keeps_the_exit_code() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_plamo-tr"))
+        .args(["text", "translate-text", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The process waits for stdin, so stderr is closed before it reports.
+    drop(child.stderr.take());
+    drop(child.stdin.take());
+    assert_eq!(child.wait().unwrap().code(), Some(252));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unwritable_stdout_is_a_failure() {
+    for args in [
+        &["language", "list-languages"][..],
+        &["help"],
+        &["--version"],
+    ] {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let status = Command::new(env!("CARGO_BIN_EXE_plamo-tr"))
+            .args(args)
+            .stdout(full)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(255), "{args:?}");
+    }
+}
+
+#[test]
+fn text_starting_with_a_hyphen_needs_an_equals_sign() {
+    let pair = [
+        "--source-language-code",
+        "ko",
+        "--target-language-code",
+        "fr",
+    ];
+    for (text, code) in [(&["--text", "- item"][..], 252), (&["--text=- item"], 254)] {
+        let args = [&["text", "translate-text"], &pair[..], text].concat();
+        assert_eq!(run(&args, b"").status.code(), Some(code), "{text:?}");
+    }
+}

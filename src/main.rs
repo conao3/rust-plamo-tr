@@ -233,6 +233,30 @@ fn usage(message: impl std::fmt::Display) -> Failure {
     Failure::Usage(anyhow!("{message}"))
 }
 
+/// Write a line to stderr. An unwritable stderr must not change the exit code,
+/// and `eprintln!` panics on one.
+fn print_diagnostic(message: std::fmt::Arguments) {
+    let _ = writeln!(io::stderr(), "{message}");
+}
+
+/// Print the help, the version, or a command line error reported by clap.
+fn print_clap(error: &clap::Error) -> ExitCode {
+    let printed = error.print();
+    if error.use_stderr() {
+        return ExitCode::from(252);
+    }
+    match printed.and_then(|()| io::stdout().flush()) {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
+            print_diagnostic(format_args!(
+                "error: failed to write stdout ({})",
+                error.kind()
+            ));
+            ExitCode::from(255)
+        }
+        _ => ExitCode::SUCCESS,
+    }
+}
+
 /// Turn a trailing `help` word into `--help`, so that `help` works at every
 /// level of the command tree.
 fn rewrite_help(mut args: Vec<OsString>) -> Vec<OsString> {
@@ -269,7 +293,7 @@ fn default_auth_file() -> anyhow::Result<PathBuf> {
 
 fn translate_text(args: TranslateTextArgs, debug: bool) -> Result<Value, Failure> {
     if debug {
-        eprintln!(
+        print_diagnostic(format_args!(
             "parameters: {}",
             serde_json::to_string(&json!({
                 "SourceLanguageCode": args.source_language_code,
@@ -278,7 +302,7 @@ fn translate_text(args: TranslateTextArgs, debug: bool) -> Result<Value, Failure
                 "InputFormat": args.input_format,
             }))
             .unwrap_or_default()
-        );
+        ));
     }
     let text = read_input(&args, io::stdin().lock())?;
     let direction = resolve(
@@ -351,17 +375,11 @@ fn main() -> ExitCode {
     let args = rewrite_help(std::env::args_os().collect());
     let matches = match Cli::command().try_get_matches_from(args) {
         Ok(matches) => matches,
-        Err(error) => {
-            let _ = error.print();
-            return ExitCode::from(if error.use_stderr() { 252 } else { 0 });
-        }
+        Err(error) => return print_clap(&error),
     };
     let cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
-        Err(error) => {
-            let _ = error.print();
-            return ExitCode::from(252);
-        }
+        Err(error) => return print_clap(&error),
     };
     let format = cli.output;
     let debug = cli.debug;
@@ -370,9 +388,9 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             if debug {
-                eprintln!("error: {:?}", failure.error());
+                print_diagnostic(format_args!("error: {:?}", failure.error()));
             } else {
-                eprintln!("error: {:#}", failure.error());
+                print_diagnostic(format_args!("error: {:#}", failure.error()));
             }
             ExitCode::from(failure.exit_code())
         }
