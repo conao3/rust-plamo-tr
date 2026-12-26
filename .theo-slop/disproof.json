@@ -1,0 +1,74 @@
+{
+  "stage": 2,
+  "auditor_commit": "95c615a3b0114b01ecd534774f8989d5b0753a7e",
+  "counts": {
+    "vetoed": 1,
+    "survived": 3,
+    "disproved": 4
+  },
+  "workflow_actions_lock_needed": false,
+  "findings": [
+    {
+      "id": "S1",
+      "status": "vetoed",
+      "location": "src/api.rs:570,664,857,895",
+      "title": "Keep the silent timeout victim",
+      "reason": "Reply::send advertises an extra byte and holds the socket open for 60 x 50 ms. Both stalled_stream_is_reported_as_a_timeout and interrupted_token_response_is_a_transport_error require the 500 ms client deadline to fire before EOF. The joined worker is the timeout victim even though it is a thread. A shorter hold can turn timeout into truncation. Peer closure depends on client cleanup and gives no deterministic saving. Preserve the sleep, joins, keepalive cadence and accept polling."
+    },
+    {
+      "id": "S2",
+      "status": "survived",
+      "location": "src/api.rs:597-639,716-717,759,817,857",
+      "title": "Four request counts are fixed by construction",
+      "reason": "Mock::start accepts once and pushes once per script slot, even for None. A missing request panics at the accept deadline and requests() propagates that panic via join().unwrap(). The retry, excessive Retry-After, redirect and translate_with scripts therefore return exactly 4, 2, 1 and 2 entries on every successful join. Extra attempts after the final slot cannot enter the vector. Only the length comparisons are redundant. Keep all joins, payload, status and error checks. No retry defect was demonstrated and adding a counter is outside this finding."
+    },
+    {
+      "id": "S3",
+      "status": "survived",
+      "location": "src/api.rs:477-482",
+      "title": "The missing terminator test discards its evidence",
+      "reason": "The valid event with completed=false decodes as index 0 and Hello. read_stream invokes the callback before returning the EOF ServiceError. Rejecting this event immediately would also pass is_err() and leave collected empty. The neighboring success test uses completed=true and [DONE]. Check the delivered chunk and the specific stream ended before [DONE] error. Keep the separate empty stream case. This is a test gap only."
+    },
+    {
+      "id": "S4",
+      "status": "disproved",
+      "location": "src/main.rs:432-456",
+      "title": "Equivalent test setup is a style choice",
+      "reason": "Both the inline destructure and translation_args call parse through rewrite_help and reject a different command. The helper is used by the stdin and HTML tests. Substitution leaves the literal help assertion and all failure paths intact. No dead path, coverage gain or measured saving."
+    },
+    {
+      "id": "S5",
+      "status": "disproved",
+      "location": "src/main.rs:138-142",
+      "title": "The serializer is live",
+      "reason": "translate_text passes both optional codes to json! for debug diagnostics. Some serializes the canonical string and None produces null. Deriving Serialize would use the newtype serializer instead of serialize_str, with equivalent ordinary JSON. The integration test checks diagnostic privacy, not the exact encoding. The private wrapper also carries the clap parser result. No demonstrated defect or speedup."
+    },
+    {
+      "id": "S6",
+      "status": "disproved",
+      "location": "src/output.rs:14,28-30",
+      "title": "The JSON formatter has a live caller",
+      "reason": "main.rs declares output privately and write_output calls render. Its default Json arm calls json to pretty-print and enforce the Value invariant. Both the control-character round trip and binary language list exercise this route. The function is absent from lib.rs exports, but inlining a live one-line helper is cosmetic."
+    },
+    {
+      "id": "S7",
+      "status": "survived",
+      "location": "src/lang.rs:107-120",
+      "title": "Explicit ja or en makes detection unnecessary when source is absent",
+      "reason": "resolve computes detect(text) and evaluates a default that Some(target) discards. The pivot guard then selects None for source regardless of detection, bypassing pair checks. This matches README.md line 116. translate_text uses that Direction for both output and Options, and TranslateRequest omits the absent source. Skip only this unused call. Preserve public detect and resolve, default selection for omitted targets, local detection for other targets and all explicit-source validation. Existing tests cover defaults and non-pivot detection. Check both explicit pivots with undetectable and same-language input."
+    },
+    {
+      "id": "S8",
+      "status": "disproved",
+      "location": "src/api.rs:407-418",
+      "title": "The comma shortcut changes observable failures",
+      "reason": "Repeated deserialization is real, but consider a line of data: bad, followed by a blank line. Today the first line immediately returns invalid event. Deferring comma-ended fields returns incomplete event at the blank line, or a transport timeout if the peer stalls instead. That can change CLI exit 254 to 255. translate_stream exposes failure timing and partial callbacks, and translate_batch uses the same path. The TRANSLATION fixture also requires adjacent complete events without separators. The synthetic gain does not establish a compatible fix or typical fragmentation."
+    }
+  ],
+  "verification": [
+    "Compared the pinned tree with 748430bdf9d9de6ee502f41bca1dcba9dffb471a. Only Stage 1 reports differ. Reviewed all six audit files and traced the library exports, CLI, tests and README. Preserve every symbol in api-surface.before.txt, including the callback contract and ServiceError classification.",
+    "Modeled resolve decisions in Python over 195112 combinations of source, target and detector result (55 listed codes, absence, JA and other on each axis). Suppressing detection only for absent source and explicit ja/en changed no modeled outcome. This checks branch logic independently of whatlang.",
+    "Recomputed all 12 paired ratios per workload from 10wh.md. Language median 18.85x, third smallest 18.43x, 11 of 12 above 1.5x. Stream median 156.75x, third smallest 146.54x. Fixed order and synthetic inputs limit both estimates. S7 stands on unused work alone. Neither ratio measures end-to-end translation.",
+    "The ten recorded warm runs have median 3.274 s. Cargo and Nix were unavailable for fresh runs. The local cold versus warm compilation gap does not establish CI savings. Both workflow action tags match actions.lock. Keep both Nix checks and leave CI unchanged."
+  ]
+}
