@@ -1,0 +1,118 @@
+{
+  "base": "748430bdf9d9de6ee502f41bca1dcba9dffb471a",
+  "environment": "Codex Cloud Linux x86_64, rustc 1.101.0, cargo 1.101.0",
+  "command": "~/.cargo/bin/cargo test --locked",
+  "cache": "warm after initial build",
+  "groups": [
+    "lib",
+    "bin",
+    "integration",
+    "doctests"
+  ],
+  "runs": [
+    {
+      "wall_ns": 3283367199,
+      "exit": 0,
+      "passed": [
+        23,
+        15,
+        6,
+        0
+      ]
+    },
+    {
+      "wall_ns": 3430673784,
+      "exit": 0,
+      "passed": [
+        23,
+        15,
+        6,
+        0
+      ]
+    },
+    {
+      "wall_ns": 3287727108,
+      "exit": 0,
+      "passed": [
+        23,
+        15,
+        6,
+        0
+      ]
+    },
+    {
+      "wall_ns": 3264377257,
+      "exit": 0,
+      "passed": [
+        23,
+        15,
+        6,
+        0
+      ]
+    },
+    {
+      "wall_ns": 3247420828,
+      "exit": 0,
+      "passed": [
+        23,
+        15,
+        6,
+        0
+      ]
+    },
+    {
+      "wall_ns": 3323808158,
+      "exit": 0,
+      "passed": [
+        23,
+        15,
+        6,
+        0
+      ]
+    },
+    {
+      "wall_ns": 3226183123,
+      "exit": 0,
+      "passed": [
+        23,
+        15,
+        6,
+        0
+      ]
+    },
+    {
+      "wall_ns": 3231175552,
+      "exit": 0,
+      "passed": [
+        23,
+        15,
+        6,
+        0
+      ]
+    },
+    {
+      "wall_ns": 3320178352,
+      "exit": 0,
+      "passed": [
+        23,
+        15,
+        6,
+        0
+      ]
+    },
+    {
+      "wall_ns": 3187889706,
+      "exit": 0,
+      "passed": [
+        23,
+        15,
+        6,
+        0
+      ]
+    }
+  ],
+  "median_ns": 3273872228.0,
+  "min_ns": 3187889706,
+  "max_ns": 3430673784,
+  "failures": 0
+}

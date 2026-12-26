@@ -1,0 +1,63 @@
+{
+  "stage": 1,
+  "base": "748430bdf9d9de6ee502f41bca1dcba9dffb471a",
+  "files": [
+    "src/api.rs",
+    "src/lang.rs",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/output.rs",
+    "tests/cli.rs"
+  ],
+  "findings": [
+    {
+      "id": "S1",
+      "category": "fixed sleep",
+      "location": "src/api.rs:570,664,857,895",
+      "detail": "The stalled mock thread sleeps for 60 x 50 ms. Joining it holds each stalled test open for 3 s despite the 500 ms client deadline. The two tests can overlap. Check a bounded wait for peer closure while preserving a silent socket. This thread is joined normally."
+    },
+    {
+      "id": "S2",
+      "category": "redundant assertions",
+      "location": "src/api.rs:597-639,716-717,759,817,857",
+      "detail": "The mock pushes exactly one request per scripted reply or panics before join succeeds. Four length assertions repeat the script size and cannot detect additional attempts after the listener exits. Keep the joins and payload checks. Use an independent attempt counter to verify retry limits."
+    },
+    {
+      "id": "S3",
+      "category": "unused test result",
+      "location": "src/api.rs:477-482",
+      "detail": "stream_without_done_is_an_error accumulates Hello but never checks it. An immediate parse failure also passes. Verify the callback payload and the missing terminator error."
+    },
+    {
+      "id": "S4",
+      "category": "duplicated test logic",
+      "location": "src/main.rs:432-456",
+      "detail": "help_as_a_parameter_value_is_kept parses and extracts TranslateTextArgs again. The translation_args helper already does both operations."
+    },
+    {
+      "id": "S5",
+      "category": "redundant wrapper",
+      "location": "src/main.rs:138-142",
+      "detail": "LanguageCode serializes its sole string field manually. A derived Serialize on this newtype has the same JSON representation. Check debug output for both present and absent codes."
+    },
+    {
+      "id": "S6",
+      "category": "redundant wrapper",
+      "location": "src/output.rs:14,28-30",
+      "detail": "json has a single caller in the private output module and wraps only pretty serialization and its invariant check. The Json match arm can express both directly."
+    },
+    {
+      "id": "S7",
+      "category": "unused computation",
+      "location": "src/lang.rs:107-120",
+      "detail": "With no source and explicit ja or en target, detect scans the text even though resolve returns source None and the specified target. Preserve detection for omitted and non-pivot targets. See 10wh.md."
+    },
+    {
+      "id": "S8",
+      "category": "repeated parsing",
+      "location": "src/api.rs:407-418",
+      "detail": "Each split data field triggers deserialization of the entire accumulated prefix. A long results array split after each comma repeatedly constructs and drops earlier chunks. See 10wh.md."
+    }
+  ],
+  "negative": "No wholly vacuous test, code-restating comment, dead legacy path or confirmed incorrect translation result identified. Keep the periodic keepalive writes, bounded accept polling and production retry backoff. No victim child sleep flagged."
+}

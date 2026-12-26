@@ -1,0 +1,30 @@
+plamo_tr 0.1.0 at 748430bdf9d9de6ee502f41bca1dcba9dffb471a
+Explicit library exports. Result<T> uses anyhow::Error unless specified.
+
+pub mod api
+  Auth (private fields, Clone, Deserialize)
+    pub fn load(path: &Path) -> Result<Self>
+  Format { Plain, Html } (Clone, Copy, Debug, PartialEq, Eq)
+  Options<'a> { pub direction: &'a Direction, pub format: Format, pub writing_style: Option<&'a str> }
+  ServiceError(pub String) (Debug, Display, Error)
+  Translator (private fields)
+    pub fn sign_in(auth: &Auth) -> Result<Self>
+    pub fn translate_stream(&self, texts: &[&str], options: &Options, on_chunk: impl FnMut(usize, &str) -> Result<()>) -> Result<()>
+    pub fn translate_batch(&self, texts: &[&str], options: &Options) -> Result<Vec<String>>
+
+pub mod lang
+  Language { pub code: &'static str, pub name: &'static str, ..private }
+  pub const LANGUAGES: &[Language]
+  pub fn parse_language(value: &str) -> Result<&'static str, String>
+  pub fn detect(text: &str) -> Option<&'static str>
+  Direction { pub source: Option<&'static str>, pub target: &'static str } (Debug, PartialEq, Eq)
+  pub fn resolve(source: Option<&'static str>, target: Option<&'static str>, text: &str) -> Result<Direction>
+
+CLI plamo-tr
+  Global --debug --output json|text|table (default json), help, -h/--help, -V/--version
+  language list-languages -> Languages [{LanguageCode, LanguageName}]
+  text translate-text (--text TEXT|file://PATH or --stdin)
+    --input-format plain|html --source-language-code CODE --target-language-code CODE
+    --writing-style plain|polite --auth-file PATH (fallback PLAMO_AUTH_FILE then config)
+    -> TranslatedText, SourceLanguageCode, TargetLanguageCode
+  Exit 0 success, 252 usage, 254 service or language pair, 255 other
