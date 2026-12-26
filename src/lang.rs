@@ -104,9 +104,11 @@ pub fn resolve(
     target: Option<&'static str>,
     text: &str,
 ) -> Result<Direction> {
-    let detected = match source {
-        Some(_) => None,
-        None => detect(text),
+    let detected = match (source, target) {
+        (Some(_), _) => None,
+        // The service detects the source itself for these targets.
+        (None, Some(target)) if is_pivot(target) => None,
+        (None, _) => detect(text),
     };
     let target = target.unwrap_or(match source.or(detected) {
         Some("ja") => "en",
@@ -174,6 +176,22 @@ mod tests {
             resolve(Some("ko"), None, "").unwrap(),
             direction(Some("ko"), "ja")
         );
+    }
+
+    #[test]
+    fn explicit_pivot_target_leaves_the_source_to_the_service() {
+        for text in [
+            "",
+            "今日はいい天気ですね。",
+            "The weather is nice today, so let us go for a walk.",
+        ] {
+            for target in ["ja", "en"] {
+                assert_eq!(
+                    resolve(None, Some(target), text).unwrap(),
+                    direction(None, target)
+                );
+            }
+        }
     }
 
     #[test]

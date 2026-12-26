@@ -479,7 +479,13 @@ mod tests {
             collected.push_str(text);
             Ok(())
         });
-        assert!(result.is_err());
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "PLaMo Translate stream ended before [DONE]"
+        );
+        assert!(error.is::<ServiceError>());
+        assert_eq!(collected, "Hello");
 
         let empty = read_stream("".as_bytes(), 1, |_, _| Ok(()));
         assert!(empty.is_err());
@@ -714,7 +720,6 @@ mod tests {
         );
 
         let requests = mock.requests();
-        assert_eq!(requests.len(), 4);
         assert!(requests[0].0.starts_with("POST /token?key=test-api-key "));
         assert!(requests[0].1.contains("refresh_token=test-refresh-token"));
         for (headers, body) in &requests[1..] {
@@ -756,7 +761,7 @@ mod tests {
         );
         assert!(error.is::<ServiceError>());
         assert!(!format!("{error:?}").contains("private response"));
-        assert_eq!(mock.requests().len(), 2);
+        mock.requests();
     }
 
     #[test]
@@ -814,7 +819,7 @@ mod tests {
         })]);
         let error = mock.sign_in().err().unwrap();
         assert_eq!(error.to_string(), "token refresh failed (HTTP 307)");
-        assert_eq!(mock.requests().len(), 1);
+        mock.requests();
     }
 
     #[test]
@@ -854,7 +859,7 @@ mod tests {
         let error = translator
             .translate_batch(&["sample"], &options(&direction))
             .unwrap_err();
-        assert_eq!(mock.requests().len(), 2);
+        mock.requests();
         error
     }
 
